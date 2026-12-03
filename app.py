@@ -300,16 +300,16 @@ def ma42(history):
     last42 = history[-42:]
     return sum(p["close"] for p in last42) / 42
  
-# 폭락장 단계 정의 (MA43 대비 하락률, 배수) — 깊은 단계가 앞에 오도록 정렬
-# v3.3/v3.5: 3단계 (35/37/41%). v3.7: 2단계 (38/53%, P112).
+# 폭락장 단계 정의 (MA43 대비 하락률, 배수) — v3.52에서 RSI-flat으로 대체되어
+# 매매 판단에 더 이상 쓰이지 않음 (레거시 보관: crash_tiers_for는 하위호환용으로만 유지).
 CRASH_TIERS = [(41, 2.5), (37, 2.1), (35, 1.95)]
 CRASH_TIERS_V37 = [(53, 3.0), (38, 1.95)]
 
 def crash_tiers_for(version):
-    """버전별 폭락장 티어표. v3.7만 2단계(P112), 나머지는 3단계(기본)."""
+    """버전별 폭락장 티어표. v3.52 이후 미사용 (레거시 보관). v3.7만 2단계(P112), 나머지는 3단계(기본)."""
     return CRASH_TIERS_V37 if str(version or "").strip().lower() == "v3.7" else CRASH_TIERS
  
-def determine_multiplier(close, ma42val, ma43val, close_20d_ago=None, crash_tiers=None):
+def determine_multiplier(close, ma42val, ma43val, close_20d_ago=None, crash_tiers=None, rsi14=None):
     """
     추추무매 매수 로직
  
@@ -321,30 +321,27 @@ def determine_multiplier(close, ma42val, ma43val, close_20d_ago=None, crash_tier
     2-2) MA42 아래 + 20일전 종가보다 낮음: 1.0003T
  
     폭락장 조건은 위 일반 매수 로직보다 항상 최우선:
-    v3.3/v3.5 (3단계): MA43 대비 -35% 이상  -> 1.95T
-                      MA43 대비 -37% 이상  -> 2.10T
-                      MA43 대비 -41% 이상  -> 2.50T
-    v3.7 (2단계, P112): MA43 대비 -38% 이상 -> 1.95T
-                      MA43 대비 -53% 이상  -> 3.00T
-    crash_tiers를 지정하지 않으면 기본 3단계(v3.3/v3.5)를 쓴다.
+    v3.52 (RSI-flat): RSI(14) <= 30 -> 1.50T 고정 매수.
+    MA43 괴리율 티어(35/37/41%, v3.7 38/53%)는 v3.52에서 완전히 없어짐.
+    RSI 데이터 부족(None)이면 폭락매수 없음 -> 일반 국면 매수로 떨어진다.
+    crash_tiers 인자는 하위호환용으로만 남기고 더 이상 쓰지 않는다.
  
     ※ 1.4976T / 0.7356T / 0.6831T / 1.0003T 는 각각
        별지점 매수와 평단매수에 절반씩 배분한다.
-    ※ 폭락장 배수(1.95T~2.5T)는 절반으로 쪼개지 않고
-       해당 단계 가격 1곳에 단독으로 집행한다. (문서 규칙)
+    ※ 폭락장 배수(1.50T)는 절반으로 쪼개지 않고
+       현재가 종가매수로 단독 집행한다. (문서 규칙)
  
     반환: (배수, 설명, 폭락장단계 or None)
+    - 폭락장단계는 RSI 임계값 30 (구 MA43 티어 %가 아님).
     """
     if ma42val is None or ma43val is None or close is None:
         return 1.0, "이동평균 데이터 부족 (기본 1.0T)", None
  
     # ---------------------------------------------------------
-    # 폭락장 조건 최우선
+    # 폭락장 조건 최우선 (v3.52 RSI-flat)
     # ---------------------------------------------------------
-    drawdown = (ma43val - close) / ma43val * 100
-    for th, mult in (crash_tiers if crash_tiers is not None else CRASH_TIERS):
-        if drawdown >= th:
-            return mult, f"MA43 대비 -{th}% 이상 구간 (폭락장 대응)", th
+    if rsi14 is not None and rsi14 <= 30:
+        return 1.5, "RSI(14) 30 이하 구간 (폭락장 대응)", 30
  
     # ---------------------------------------------------------
     # 일반 매수 로직
@@ -375,31 +372,37 @@ def determine_multiplier(close, ma42val, ma43val, close_20d_ago=None, crash_tier
     # 2-2 하락추세: 0.50015T 별지점 + 0.50015T 평단
     return 1.0003, "MA42 아래 + 20일전 종가 아래 (하락추세)", None
  
-def crash_tier_table(ma43val, base1x, tiers=None):
-    """MA43 대비 추가 하락률(35/37/41%)별 폭락장 매수 단가·수량표 (참고용, 실제 발동은 determine_multiplier가 판단)"""
+def crash_tier_table(close, base1x, rsi14=None):
+    """v3.52 RSI-flat 폭락장 매수 단가·수량표 (참고용, 실제 발동은 determine_multiplier가 판단).
+    RSI(14)<=30이면 1.5T 고정 매수 1행만 반환. RSI>30이거나 데이터 부족이면 빈 표.
+    구 시그니처 crash_tier_table(ma43val, base1x, tiers)는 폐기 — 첫 인자는 이제 현재가."""
     rows = []
-    if ma43val is None:
+    if rsi14 is None or rsi14 > 30 or close is None or close <= 0:
         return rows
-    for th, mult in sorted(tiers if tiers is not None else CRASH_TIERS):
-        price = ma43val * (1 - th / 100)
-        amount = base1x * mult if base1x is not None else None
-        qty = (amount / price) if amount is not None and price and price > 0 else None
-        rows.append({"tier": th, "mult": mult, "price": price, "amount": amount, "qty": qty})
+    amount = base1x * 1.5 if base1x is not None else None
+    qty = (amount / close) if amount is not None else None
+    rows.append({"tier": 30, "mult": 1.5, "price": close, "amount": amount, "qty": qty})
     return rows
 
 def render_crash_ladder(g):
-    """폭락장 단계표(+@ 안내)를 표시한다. 일반/폭락장 가이드 공용.
+    """폭락장 매수표(+@ 안내)를 표시한다. 일반/폭락장 가이드 공용.
 
-    폭락장 모드에서도 단계표를 그대로 보여줘서 다음 단계 가격을
-    확인할 수 있게 한다. 발동 중인 단계에는 '← 현재 단계'를 표시한다.
-    (money/shares_fmt/st는 호출 시점에 이미 정의돼 있다.)
+    v3.52 RSI-flat: RSI(14)<=30일 때만 1.5T 고정 매수 1행 표시.
+    미발동이면 발동 조건과 현재 RSI만 안내한다.
+    발동 중인 행에는 '← 현재 단계'를 표시한다.
+    (money/shares_fmt/rsi_fmt/st는 호출 시점에 이미 정의돼 있다.)
     """
-    rows = crash_tier_table(g["ma43"], g["base1x"], g.get("crash_tiers"))
-    if not rows:
-        return
+    rows = crash_tier_table(g["close"], g["base1x"], g.get("rsi14"))
     active = g.get("crash_tier")
+    if not rows:
+        st.markdown(
+            '<div class="kv-label" style="margin-top:6px;">+@ 폭락장 매수 (RSI(14)≤30일 때 1.5T 고정 종가매수'
+            f' — 현재 RSI {rsi_fmt(g.get("rsi14"))})</div>',
+            unsafe_allow_html=True,
+        )
+        return
     st.markdown(
-        '<div class="kv-label" style="margin-top:6px;">+@ 폭락장 매수 (발동시 일반매수 대신 해당 단계 1개만 종가매수)</div>',
+        '<div class="kv-label" style="margin-top:6px;">+@ 폭락장 매수 (RSI(14)≤30일 때 1.5T 고정 종가매수)</div>',
         unsafe_allow_html=True,
     )
     lines = ""
@@ -410,7 +413,7 @@ def render_crash_ladder(g):
         lines += (
             f'<div style="display:flex; justify-content:space-between; '
             f'font-family: ui-monospace, monospace; font-size:13px; padding:3px 0; color:var(--loss); {weight}">'
-            f'<span>- {row["tier"]}% ({row["mult"]:.2f}T){mark}</span>'
+            f'<span>RSI≤30 (1.50T){mark}</span>'
             f'<span>{money(row["price"])} × {shares_fmt(row["qty"])}</span></div>'
         )
     st.markdown(f'<div class="note">{lines}</div>', unsafe_allow_html=True)
@@ -1174,6 +1177,25 @@ def determine_buy_action(current_price, avg_cost, star_point):
 
     return "계산 불가"
 
+def compute_rsi14(closes, period=14):
+    """RSI(period) Wilder — 백테스트(backtest.py)와 동일한 공식.
+    종가 리스트(오래된 -> 최신 순)를 받아 마지막 봉 기준 RSI를 반환.
+    당일 종가 포함 (백테스트 rsi_arr와 동일). 데이터 부족(유효값 없음)이면 None.
+    v3.52 폭락장 매수 판단(determine_multiplier) + 표시용."""
+    if closes is None or len(closes) < period + 1:
+        return None
+    _delta = pd.Series([float(c) for c in closes]).diff()
+    _gain = _delta.clip(lower=0)
+    _loss = -_delta.clip(upper=0)
+    _avg_gain = _gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    _avg_loss = _loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    _rs = _avg_gain / _avg_loss
+    _rsi = 100 - (100 / (1 + _rs))
+    _last = _rsi.iloc[-1]
+    if pd.isna(_last):
+        return None
+    return float(_last)
+
 def compute_guide(p, market=None, reserve_parent_T=None):
     r = active_round(p)
     if r is None or p["config"] is None:
@@ -1184,6 +1206,7 @@ def compute_guide(p, market=None, reserve_parent_T=None):
     # 예비금 포트폴리오 규칙 (본계좌는 기본값 v3.3으로 기존 동작 유지).
     version = str(cfg.get("version", "v3.3") or "v3.3").strip().lower()
     is_reserve = bool(cfg.get("is_reserve", False))
+    # MA43 티어표 — v3.52 이후 매매 판단 미사용 (레거시: 가이드 dict 하위호환용으로만 유지).
     crash_tiers = crash_tiers_for(version)
 
     # Yahoo Finance 자동 시세
@@ -1242,6 +1265,19 @@ def compute_guide(p, market=None, reserve_parent_T=None):
     )
 
     # ---------------------------------------------------------
+    # RSI(14) — 폭락장 매수 판단(v3.52 RSI-flat) + 표시용
+    # 백테스트와 동일한 Wilder 공식, 당일 종가 포함.
+    # 장중: 전일 종가까지(ref_rows). 마감 후: 오늘 봉 포함
+    # (history에 오늘 봉이 있으면 그 종가를 덧붙인다).
+    # 주의: 장중에는 전일 종가 기준 RSI라 종가 확정 시 신호가 바뀔 수 있다.
+    # ---------------------------------------------------------
+    _today_bar = next((x for x in hist_rows if x["date"] == today_str), None)
+    _rsi_closes = [x["close"] for x in ref_rows] + (
+        [_today_bar["close"]] if _today_bar is not None else []
+    )
+    rsi14 = compute_rsi14(_rsi_closes)
+
+    # ---------------------------------------------------------
     # 추추무매 매수 배수 계산
     #
     # 중요:
@@ -1256,7 +1292,8 @@ def compute_guide(p, market=None, reserve_parent_T=None):
         ma42val,
         ma43val,
         close_20d_ago,
-        crash_tiers
+        crash_tiers,
+        rsi14,
     )
 
     # =========================================================
@@ -1376,16 +1413,17 @@ def compute_guide(p, market=None, reserve_parent_T=None):
     )
 
     # ---------------------------------------------------------
-    # 폭락장 가격
-    # 반드시 MA43 기준
+    # 폭락장 가격 (v3.52 RSI-flat)
+    # RSI≤30 폭락매수는 현재가 종가매수 — MA43 기준 티어 가격이 없다.
+    # crash_price는 현재가, crash_qty는 목표금액 ÷ 현재가.
     # ---------------------------------------------------------
     crash_price = None
     crash_qty = None
 
-    if crash_tier is not None and ma43val is not None:
-        crash_price = ma43val * (1 - crash_tier / 100)
+    if crash_tier is not None and close is not None and close > 0:
+        crash_price = close
 
-        if target_amount is not None and crash_price > 0:
+        if target_amount is not None:
             crash_qty = target_amount / crash_price
 
     s_pct = sell_profit_pct(symbol)
@@ -1532,6 +1570,52 @@ def compute_guide(p, market=None, reserve_parent_T=None):
 
     quarter_qty = r["qty"] / 4
 
+    # ---- 쿼터매도 당일 매도 후 추정 매수 (2026-12-02 에이든 지시: 둘 다 보여주기) ----
+    # 쿼터매도가 걸리는 날(현재가 >= 별지점)에는 매도 후 값을 12:40 현재가로 추정해 매수를 계산한다.
+    # 매도 후 T = T x (1 - 실제 매도비율), 평단은 매도해도 안 바뀌므로 매도 후 별지점은 T만으로 계산.
+    # 잔금 증가분 = 매도주수 x min(평단, 현재가) (익절이면 원가 부분만 잔금에, 손절이면 매도대금 전액).
+    est_post_sell = None
+    if (r["qty"] > 0 and star_point is not None and close is not None and close > 0
+            and close >= star_point and not is_first_buy and not is_exit_day):
+        _nq = int(r["qty"] * 0.25)
+        if _nq > 0:
+            _ratio = _nq / r["qty"]
+            _est_T = T * (1 - _ratio)
+            _est_star_pct = star_percent(symbol, splits, _est_T)
+            _est_star = r["avgCost"] * (1 + _est_star_pct / 100) if r["avgCost"] > 0 else None
+            _cash_in = _nq * min(r["avgCost"], close)
+            _est_cash = r["cash"] + _cash_in
+            _est_div = eff_splits - _est_T
+            _est_1x = _est_cash / _est_div if _est_div > 0 else None
+            if _est_1x is not None and _est_star is not None:
+                if crash_tier is not None:
+                    # 폭락장 매수는 별지점·평단 조건 없이 1.5T 전액
+                    _est_fill = 1.0
+                    _est_amt = _est_1x * mult
+                else:
+                    _sf = close <= _est_star - 0.01
+                    _af = close <= r["avgCost"]
+                    _est_fill = 0.5 * _sf + 0.5 * _af
+                    _est_amt = _est_1x * mult * _est_fill
+                _est_qty = int(_est_amt // close) if _est_amt > 0 else 0
+                _est_action = determine_buy_action(
+                    close,
+                    r["avgCost"],
+                    _est_star - 0.01,
+                )
+                est_post_sell = dict(
+                    est_T=_est_T, est_star=_est_star, est_star_pct=_est_star_pct,
+                    est_cash=_est_cash, est_action=_est_action,
+                    est_1x=_est_1x, est_fill=_est_fill, est_qty=_est_qty,
+                    est_amt=_est_amt, sell_qty=_nq,
+                )
+
+    # (참고) "현재가 기준"(매도 전 기준 매수)과 "쿼터매도후 추정치"(매도 후 추정 기준 매수)는
+    # 서로 다른 개념이다. compute_guide의 매수 기준값은 매도 전 기준으로 두고,
+    # 추정치는 est_post_sell로 따로 계산한다. 대시보드에는 두 줄을 따로 보여주고,
+    # 주문서(daily_order_guide.py)의 실제 매수는 추정치 기준으로 한다
+    # (2026-12-02 에이든 결정: 추정치가 나오면 추정치로 매수한다).
+
     final_sell_qty = r["qty"]
 
     return dict(
@@ -1546,6 +1630,9 @@ def compute_guide(p, market=None, reserve_parent_T=None):
 
     # MA43 대비 괴리율
     gap_pct=ma43_gap_pct,
+
+    # RSI(14) — 폭락장 매수 판단(v3.52) + 표시용 (백테스트 Wilder 공식, 당일 종가 포함)
+    rsi14=rsi14,
 
     mult=mult,
     tier=reason,
@@ -1567,6 +1654,7 @@ def compute_guide(p, market=None, reserve_parent_T=None):
 
     buy_qty=buy_qty,
     one_time_buy_amount=base1x,
+    est_post_sell=est_post_sell,
 
     sell_target=sell_target,
     s_pct=s_pct,
@@ -1601,12 +1689,13 @@ def compute_guide(p, market=None, reserve_parent_T=None):
     reserve_used=reserve_used,
     reserve_base=reserve_base,
 
-    # 예비금 포트폴리오 규칙·연동 상태
+    # 예비금 포트폴리오 규칙·연동 상태 (2026-12-02 수정: 발동 기준 T≥20 → T>19.00.
+    # T=19.00에서는 본체가 1T를 온전히 살 수 있어 대기, 19.00을 넘으면 예비금 발동.)
     version=version,
     is_reserve=is_reserve,
     crash_tiers=crash_tiers,
     reserve_parent_T=reserve_parent_T,
-    reserve_active=(True if reserve_parent_T is None else reserve_parent_T >= 20) if is_reserve else None,
+    reserve_active=(True if reserve_parent_T is None else reserve_parent_T > 19.00) if is_reserve else None,
 
     market=market,
 )
@@ -1621,6 +1710,20 @@ def pct(n):
         return "—"
     sign = "+" if n >= 0 else ""
     return f"{sign}{n:.2f}%"
+
+def rsi_fmt(n):
+    """RSI(14) 표시: 소수점 1자리. 데이터 부족이면 '데이터 부족'."""
+    return "데이터 부족" if n is None else f"{n:.1f}"
+
+def rsi_color(n):
+    """RSI(14) 색상: 30 이하 빨강(과매도), 70 이상 파랑(과매수), 그 외 기본."""
+    if n is None:
+        return None
+    if n <= 30:
+        return "var(--loss)"
+    if n >= 70:
+        return "var(--accent)"
+    return None
  
 def qty_fmt(n):
     return "—" if n is None else f"{n:,.4f}"
@@ -1818,6 +1921,92 @@ if active_id is None:
     st.title("📊 추추무매 포트폴리오")
     st.caption("현재 진행 중인 추추무매 포트폴리오를 관리하고 추적하세요.")
  
+    # 야후시세 (메인 대시보드 최상단)
+    _dash_cfg = next((pp.get("config") for pp in portfolios if pp.get("config")), None)
+    _dash_symbol = _dash_cfg["symbol"] if _dash_cfg else "SOXL"
+    try:
+        _dash_market = fetch_yahoo_market(_dash_symbol)
+        _dash_market_error = None
+    except Exception as _exc:
+        _dash_market = {
+            "symbol": _dash_symbol,
+            "price": None,
+            "ma20": None,
+            "gap_pct": None,
+            "previous_close": None,
+            "timestamp": None,
+            "fetched_at": None,
+            "source_label": "Yahoo 연결 실패",
+            "market_open": False,
+            "ext_price": None,
+            "ext_label": None,
+            "ext_timestamp": None,
+            "on_price": None,
+            "history": [],
+        }
+        _dash_market_error = str(_exc)
+    _dash_first_p = next((pp for pp in portfolios if pp.get("config")), None)
+    _dash_guide = None
+    if _dash_first_p is not None:
+        try:
+            _dash_guide = compute_guide(_dash_first_p, _dash_market, reserve_parent_t(data, _dash_first_p))
+        except Exception:
+            _dash_guide = None
+
+    st.markdown('<div class="card">', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="card-title">Yahoo Finance 자동 시세 '
+        f'<span class="tag buy">자동 갱신</span></div>',
+        unsafe_allow_html=True,
+    )
+    if _dash_market_error:
+        st.error(f"Yahoo Finance 시세를 불러오지 못했습니다: {_dash_market_error}")
+    _dm = _dash_market
+    _dg = _dash_guide
+    cc1, cc2, cc3, cc4, cc5, cc6 = st.columns(6)
+    with cc1:
+        price_html = money(_dm["price"])
+        small_parts = []
+        if _dm.get("ext_price") is not None and _dm.get("ext_label"):
+            small_parts.append(f'{_dm["ext_label"]} {money(_dm["ext_price"])}')
+        if _dm.get("on_price") is not None:
+            small_parts.append(f'야간 {money(_dm["on_price"])}')
+        if small_parts:
+            price_html += (
+                f' <span style="font-size:11px; color:#868E96;">'
+                f'{" · ".join(small_parts)}</span>'
+            )
+        kv("현재 가격", price_html)
+    with cc2:
+        kv(
+            "MA43",
+            money(_dg["ma43"])
+            if _dg and _dg["ma43"] is not None
+            else "데이터 부족"
+        )
+    with cc3:
+        kv(
+            "RSI(14)",
+            rsi_fmt(_dg["rsi14"]) if _dg else "데이터 부족",
+            color=rsi_color(_dg["rsi14"]) if _dg else None,
+        )
+    with cc4:
+        kv("적용 배수", f'{_dg["mult"]:.2f}T' if _dg else "—")
+    with cc5:
+        kv("시장 상태", "장중" if _dm["market_open"] else "장외/휴장")
+
+    st.markdown(
+        f'<div class="note">데이터: <b>{_dm["source_label"]}</b> · '
+        f'마지막 업데이트: {_dm["fetched_at"][:19].replace("T", " ") if _dm["fetched_at"] else "—"} '
+        f'(미국 동부시간 기준)</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    if st.button("🔄 지금 Yahoo 시세 새로고침", key="dash_yahoo_refresh", use_container_width=True):
+        fetch_yahoo_market.clear()
+        st.rerun()
+
     # 1. 포트폴리오 목록 카드 뷰
     if portfolios:
         st.markdown("### 📋 오늘의 매수/매도 가이드 요약")
@@ -1923,27 +2112,46 @@ if active_id is None:
                                 else None
                             )
                             st.markdown(
-                                f'<div class="note warn"><b>🚨 폭락장 대응 (-{g["crash_tier"]}% · {g["mult"]:.2f}T)</b><br>'
+                                f'<div class="note warn"><b>🚨 폭락장 대응 (RSI {rsi_fmt(g.get("rsi14"))} ≤ 30 · {g["mult"]:.2f}T)</b><br>'
                                 f'<span style="margin-left:20px;">현재가 기준 {money(g["close"])} × {shares_fmt(crash_qty_disp)} 단독 매수</span><br>'
-                                f'<b>🔴 매도 20%:</b> {money(g["sell_target"])} × {shares_fmt(g["final_sell_qty"])}</div>',
+                                + (
+                                    f'<span style="margin-left:20px;">쿼터매도후 기준 {money(g["close"])} × {shares_fmt(g["est_post_sell"]["est_qty"])} 단독 매수</span><br>'
+                                    if g.get("est_post_sell")
+                                    else ""
+                                )
+                                + f'<b>🔴 매도 20%:</b> {money(g["sell_target"])} × {shares_fmt(g["final_sell_qty"])}</div>',
                                 unsafe_allow_html=True,
                             )
                         elif g and g["buy_trigger"]:
                             # 매수 수량은 종가 주문에 맞춰 현재가 기준으로 표시한다:
-                            # 목표금액 ÷ 현재가. 소진 구간에서는 목표금액이 계산되지 않으므로
+                            # 실제로 걸리는 다리 금액 ÷ 현재가. (2026-12-02 수정: 전액 기준이 아니라
+                            # 걸리는 다리만으로 계산 — 별지점 다리만 걸리면 절반 금액이다.)
+                            # 소진 구간에서는 목표금액이 계산되지 않으므로
                             # 표시용으로만 1T = 시드 ÷ 분할수로 간주해 채운다.
                             target_disp = g["target_amount"]
                             if target_disp is None and cfg.get("capital") and cfg.get("splits"):
                                 target_disp = cfg["capital"] / cfg["splits"] * g["mult"]
+                            _action2 = (g["buy_action"] or "").strip()
+                            if _action2 == "평단 매수, ★지점 매수":
+                                _active_disp = target_disp
+                            elif _action2 in ("평단 매수", "★지점 매수"):
+                                _active_disp = target_disp / 2 if target_disp is not None else None
+                            else:
+                                _active_disp = 0.0
                             buy_qty_disp = (
-                                target_disp / g["close"]
-                                if target_disp is not None and g["close"]
+                                _active_disp / g["close"]
+                                if _active_disp is not None and g["close"]
                                 else None
                             )
                             st.markdown(
                                 f'<div class="note"><b>🟢 매수 <span class="tag buy">★ {pct(g["star_pct"])}</span></b> <br>'
                                 f'<span style="margin-left:40px;">현재가 기준 {money(g["close"])} × {shares_fmt(buy_qty_disp)} <br>'
-                                f'<b>🟡 매도LOC <span class="tag buy">★ {pct(g["star_pct"])}</span></b><br>'
+                                + (
+                                    f'<span style="margin-left:40px;">쿼터매도후 기준 {money(g["close"])} × {shares_fmt(g["est_post_sell"]["est_qty"])} <br>'
+                                    if g.get("est_post_sell")
+                                    else ""
+                                )
+                                + f'<b>🟡 매도LOC <span class="tag buy">★ {pct(g["star_pct"])}</span></b><br>'
                                 f'<span style="margin-left:40px;">{money(g["star_point"])} × {shares_fmt(g["quarter_qty"])}<br>'
                                 f'<b>🔴 매도 20%:</b> {money(g["sell_target"])} × {shares_fmt(g["final_sell_qty"])}</div>',
                                 unsafe_allow_html=True,
@@ -1958,6 +2166,25 @@ if active_id is None:
                         st.rerun()
                     st.markdown('</div>', unsafe_allow_html=True)
  
+    # 최근 20일 종가 / MA20 계산에 사용
+    st.markdown('<div class="card">', unsafe_allow_html=True)
+    st.markdown('<div class="card-title">최근 20일 종가 / MA20 계산에 사용</div>', unsafe_allow_html=True)
+
+    _dash_hist_rows = _dash_market.get("history", []) if _dash_market else []
+    if _dash_hist_rows:
+        _dash_hist_df = pd.DataFrame(_dash_hist_rows)
+        _dash_hist_df = _dash_hist_df.rename(
+            columns={"date": "날짜", "close": "종가"}
+        )
+        _dash_hist_df["종가"] = _dash_hist_df["종가"].map(lambda x: round(float(x), 2))
+        st.dataframe(
+            _dash_hist_df.tail(20).iloc[::-1],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.markdown("</div>", unsafe_allow_html=True)
+
     # 2. 새로운 포트폴리오 추가 버튼 (+)
     st.markdown("---")
     with st.expander("➕ 새 포트폴리오 추가하기", expanded=not bool(portfolios)):
@@ -1968,13 +2195,13 @@ if active_id is None:
             p_symbol = st.selectbox("종목", ["TQQQ", "SOXL"])
             if _is_reserve_new:
                 # 예비금: 버전(v3.5/v3.7)·분할(10/20)·연동 본계좌를 고른다.
-                # 본계좌 T≥20(소진)일 때만 예비금이 활성화된다.
+                # 본계좌 T>19.00(소진)일 때만 예비금이 활성화된다.
                 p_version = st.selectbox("버전 (예비금 규칙)", ["v3.5", "v3.7"], index=0)
                 p_splits = st.selectbox("분할 수", [10, 20, 40], index=0)
                 _parent_names = [pp["name"] for pp in portfolios if not (pp.get("config") or {}).get("is_reserve")]
                 if _parent_names:
                     _def_parent = _parent_names.index("soxl 20분할") if "soxl 20분할" in _parent_names else 0
-                    p_parent = st.selectbox("연동 본계좌 (T≥20일 때 예비금 활성화)", _parent_names, index=_def_parent)
+                    p_parent = st.selectbox("연동 본계좌 (T>19.00일 때 예비금 활성화)", _parent_names, index=_def_parent)
                 else:
                     p_parent = None
                     st.caption("연동할 본계좌가 없습니다. 본계좌를 먼저 만드세요.")
@@ -2038,7 +2265,7 @@ if current_p["config"] is None:
             setup_version = st.selectbox("버전 (예비금 규칙)", ["v3.5", "v3.7"], index=0)
             splits = st.selectbox("분할 수", [10, 20, 40], index=0)
             _setup_parents = [pp["name"] for pp in data["portfolios"] if pp["id"] != current_p["id"] and not (pp.get("config") or {}).get("is_reserve")]
-            setup_parent = st.selectbox("연동 본계좌 (T≥20일 때 예비금 활성화)", _setup_parents, index=_setup_parents.index("soxl 20분할") if "soxl 20분할" in _setup_parents else 0) if _setup_parents else None
+            setup_parent = st.selectbox("연동 본계좌 (T>19.00일 때 예비금 활성화)", _setup_parents, index=_setup_parents.index("soxl 20분할") if "soxl 20분할" in _setup_parents else 0) if _setup_parents else None
         else:
             setup_version = "v3.3"
             splits = st.selectbox("분할 수", [20, 40], index=1)
@@ -2253,28 +2480,28 @@ if guide is not None:
 st.markdown('<div style="height:6px;"></div>', unsafe_allow_html=True)
  
 # 탭 메뉴
-tab_guide, tab_market, tab_trade, tab_history, tab_settings = st.tabs(
-    ["오늘의 가이드", "자동 시세", "매매기록", "히스토리", "설정"]
+tab_guide, tab_trade, tab_history, tab_settings = st.tabs(
+    ["오늘의 가이드", "매매기록", "히스토리", "설정"]
 )
  
 # ---------------- 오늘의 가이드 ----------------
 with tab_guide:
     g = guide
 
-    # 예비금 포트폴리오: 연동 본계좌 소진 상태 표시 (본계좌 T≥20일 때만 활성).
+    # 예비금 포트폴리오: 연동 본계좌 소진 상태 표시 (본계좌 T>19.00일 때만 활성).
     if g is not None and g.get("is_reserve"):
         _rp_T = g.get("reserve_parent_T")
         _rp_name = cfg.get("reserve_parent") or "본계좌"
         _rp_T_txt = f"T={_rp_T:.2f}" if _rp_T is not None else "T 확인 불가"
         if g.get("reserve_active"):
             st.markdown(
-                f'<div class="note"><b>🛡️ 예비금 활성</b> — 연동 {_rp_name} {_rp_T_txt} (≥20 소진) · '
+                f'<div class="note"><b>🛡️ 예비금 활성</b> — 연동 {_rp_name} {_rp_T_txt} (>19.00 소진) · '
                 f'버전 {g.get("version", "v3.5")} · {cfg.get("splits")}분할 · 1T {money(cfg.get("capital", 0) / cfg["splits"]) if cfg.get("splits") else "—"}</div>',
                 unsafe_allow_html=True,
             )
         else:
             st.markdown(
-                f'<div class="note warn"><b>⏸️ 예비금 대기</b> — 연동 {_rp_name} {_rp_T_txt} (&lt;20, 소진 해제) · '
+                f'<div class="note warn"><b>⏸️ 예비금 대기</b> — 연동 {_rp_name} {_rp_T_txt} (≤19.00, 소진 해제) · '
                 f'보유 중이면 전량 청산 후 대기하세요. 신규 매수는 하지 않습니다.</div>',
                 unsafe_allow_html=True,
             )
@@ -2329,8 +2556,9 @@ with tab_guide:
 
     with cc4:
         kv(
-            "MA43 대비 괴리율",
-            pct(g["gap_pct"])
+            "RSI(14)",
+            rsi_fmt(g.get("rsi14")),
+            color=rsi_color(g.get("rsi14")),
         )
 
     with cc5:
@@ -2380,7 +2608,7 @@ with tab_guide:
             half_qty = (half_amt / g["close"]) if (half_amt and g["close"]) else None
             first_qty = (g["base1x"] / g["close"]) if (g["base1x"] and g["close"]) else None
             if g["crash_tier"] is not None:
-                half_label = f'② 폭락장 대응 절반 (-{g["crash_tier"]}%)'
+                half_label = f'② 폭락장 대응 절반 (RSI≤30 · 1.50T)'
             else:
                 half_label = f'② 일일매수 절반 ({g["mult"]:.2f}T × 0.5)'
             st.markdown('<div class="card">', unsafe_allow_html=True)
@@ -2410,7 +2638,7 @@ with tab_guide:
             half_qty = (half_amt / g["close"]) if (half_amt and g["close"]) else None
             first_qty = (g["base1x"] / g["close"]) if (g["base1x"] and g["close"]) else None
             if g["crash_tier"] is not None:
-                half_label = f'② 폭락장 대응 절반 (-{g["crash_tier"]}%)'
+                half_label = f'② 폭락장 대응 절반 (RSI≤30 · 1.50T)'
             else:
                 half_label = f'② 일일매수 절반 ({g["mult"]:.2f}T × 0.5)'
             st.markdown('<div class="card">', unsafe_allow_html=True)
@@ -2428,7 +2656,7 @@ with tab_guide:
             st.markdown("</div>", unsafe_allow_html=True)
     elif g["crash_tier"] is not None:
         # -----------------------------------------------------------------
-        # 폭락장 대응: 문서 규칙상 가장 깊은 단계 1개만 단독 실행하고,
+        # 폭락장 대응 (v3.52 RSI-flat): RSI(14)≤30일 때 1.5T 고정 매수 1건만 단독 실행하고,
         # 일반 종가 매수/매도(평단매수·별지점매수)는 무시한다.
         # 따라서 목표금액을 절반으로 쪼개지 않는다.
         # -----------------------------------------------------------------
@@ -2437,24 +2665,17 @@ with tab_guide:
             f'<div class="card-title">매수 가이드 <span class="tag loss">🚨 폭락장 대응 · {g["mult"]:.2f}T</span></div>',
             unsafe_allow_html=True,
         )
-        qty_at_close = (
-            g["target_amount"] / g["close"]
-            if g["target_amount"] is not None and g["close"]
-            else None
-        )
         st.markdown(
             f'<div class="kv-value" style="font-size:17px; margin-top:8px; line-height:1.9;">'
-            f'<span style="font-size:9pt; color:#000000; font-weight:bold;">MA43 대비 -{g["crash_tier"]}% 단독 매수</span> '
+            f'<span style="font-size:9pt; color:#000000; font-weight:bold;">RSI(14) {rsi_fmt(g.get("rsi14"))} ≤ 30 단독 매수</span> '
             f'<span style="font-size:15pt;color:#F03E3E;">{money(g["crash_price"])} × {shares_fmt(g["crash_qty"])}</span>'
-            f'<br><span style="font-size:9pt; color:#000000; font-weight:bold;">'
-            f'현재가 기준 → {money(g["close"])} × {shares_fmt(qty_at_close)}</span>'
             f'<br><span style="font-size:9pt; color:#000000; font-weight:bold;">'
             f'목표금액 {money(g["target_amount"])} (1T {money(g["base1x"])} × {g["mult"]:.2f})</span>'
             f'</div>',
             unsafe_allow_html=True,
         )
         st.markdown(
-            '<div class="note warn">폭락장 대응은 앞선 모든 로직에 <b>최우선</b>하며, 가장 깊은 단계 1개만 실행합니다. '
+            '<div class="note warn">폭락장 대응은 앞선 모든 로직에 <b>최우선</b>하며, RSI(14)≤30일 때 1.5T 고정 매수 1건만 실행합니다. '
             '오늘은 평단매수 / ★지점매수를 하지 않습니다. '
             '이 매수로 일일매수금과 T값을 예외적으로 초과할 수 있으며, T가 빠르게 올라 소진(리버스)모드가 앞당겨질 수 있습니다.</div>',
             unsafe_allow_html=True,
@@ -2464,19 +2685,38 @@ with tab_guide:
     else:
         # 문서 규칙: 목표금액을 항상 절반씩 나눠 "평단가"와 "★지점(별지점)"에 각각 매수한다.
         # (1.4976T / 0.7356T / 0.6831T / 1.0003T 로 목표금액 자체가 달라질 뿐, 절반씩 나누는 방식은 동일)
+        # 2026-12-02 수정: 현재가 기준 주수는 실제로 걸리는 다리 금액만으로 계산한다.
+        # 별지점 다리만 걸리면 절반 금액, 평단 다리만 걸리면 절반 금액, 둘 다 걸리면 전액이다.
+        # (기존에는 조건과 무관하게 전액 기준 주수가 나와서, 한 다리만 걸리는 날에도 둘 다 합친 주수가 나왔다.)
+        _action = (g["buy_action"] or "").strip()
+        _both = _action == "평단 매수, ★지점 매수"
+        _avg_only = _action == "평단 매수"
+        _star_only = _action == "★지점 매수"
+        _active_amount = None
+        if g["target_amount"] is not None:
+            if _both:
+                _active_amount = g["target_amount"]
+            elif _avg_only or _star_only:
+                _active_amount = g["target_amount"] / 2
+            else:
+                _active_amount = 0.0
         half_amount = g["target_amount"] / 2 if g["target_amount"] is not None else None
 
         qty_avgcost = (
             half_amount / r["avgCost"]
-            if half_amount is not None and r["avgCost"] > 0
-            else None
+            if half_amount is not None and r["avgCost"] > 0 and (_both or _avg_only)
+            else 0
         )
         qty_starpoint = (
             half_amount / g["buy_trigger"]
-            if half_amount is not None and g["buy_trigger"]
+            if half_amount is not None and g["buy_trigger"] and (_both or _star_only)
+            else 0
+        )
+        current_price_qty = (
+            _active_amount / g["close"]
+            if _active_amount is not None and g["close"]
             else None
         )
-        current_price_qty = g["buy_qty"]
  
         st.markdown('<div class="card">', unsafe_allow_html=True)
         st.markdown(
@@ -2513,7 +2753,13 @@ with tab_guide:
             f'<span style="font-size:14pt;color:#B197FC;">{money(g["buy_trigger"])} × {shares_fmt(qty_starpoint)}</span>'
             f'<br><span style="font-size:9pt; color:#000000; font-weight:bold;">'
             f'현재가 기준 → {money(g["close"])} × {shares_fmt(current_price_qty)}</span>'
-            f'</div>',
+            + (
+                f'<br><span style="font-size:9pt; color:#000000; font-weight:bold;">'
+                f'쿼터매도후 기준 → {money(g["close"])} × {shares_fmt(g["est_post_sell"]["est_qty"])}</span>'
+                if g.get("est_post_sell")
+                else ""
+            )
+            + f'</div>',
             unsafe_allow_html=True,
         )
  
@@ -2555,77 +2801,6 @@ with tab_guide:
             unsafe_allow_html=True,
         )
         st.markdown("</div>", unsafe_allow_html=True)
- 
-# ---------------- 자동 시세 ----------------
-with tab_market:
-    m = market
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown(
-        f'<div class="card-title">Yahoo Finance 자동 시세 '
-        f'<span class="tag buy">자동 갱신</span></div>',
-        unsafe_allow_html=True,
-    )
- 
-    cc1, cc2, cc3, cc4, cc5, cc6 = st.columns(6)
-    with cc1:
-        price_html = money(m["price"])
-        small_parts = []
-        if m.get("ext_price") is not None and m.get("ext_label"):
-            small_parts.append(f'{m["ext_label"]} {money(m["ext_price"])}')
-        if m.get("on_price") is not None:
-            small_parts.append(f'야간 {money(m["on_price"])}')
-        if small_parts:
-            price_html += (
-                f' <span style="font-size:11px; color:#868E96;">'
-                f'{" · ".join(small_parts)}</span>'
-            )
-        kv("현재 가격", price_html)
-    with cc2:
-        kv(
-            "MA43",
-            money(guide["ma43"])
-            if guide and guide["ma43"] is not None
-            else "데이터 부족"
-        )
-    with cc3:
-        kv(
-            "MA43 괴리율",
-            pct(guide["gap_pct"]) if guide else "데이터 부족"
-        )
-    with cc4:
-        kv("적용 배수", f'{guide["mult"]:.2f}T' if guide else "—")
-    with cc5:
-        kv("시장 상태", "장중" if m["market_open"] else "장외/휴장")
- 
-    st.markdown(
-        f'<div class="note">데이터: <b>{m["source_label"]}</b> · '
-        f'마지막 업데이트: {m["fetched_at"][:19].replace("T", " ") if m["fetched_at"] else "—"} '
-        f'(미국 동부시간 기준)</div>',
-        unsafe_allow_html=True,
-    )
-    st.markdown("</div>", unsafe_allow_html=True)
- 
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown('<div class="card-title">최근 20일 종가 / MA20 계산에 사용</div>', unsafe_allow_html=True)
- 
-    hist_rows = m.get("history", [])
-    if hist_rows:
-        hist_df = pd.DataFrame(hist_rows)
-        hist_df = hist_df.rename(
-            columns={"date": "날짜", "close": "종가"}
-        )
-        hist_df["종가"] = hist_df["종가"].map(lambda x: round(float(x), 2))
-        st.dataframe(
-            hist_df.tail(20).iloc[::-1],
-            use_container_width=True,
-            hide_index=True,
-        )
- 
-    st.markdown("</div>", unsafe_allow_html=True)
- 
-    if st.button("🔄 지금 Yahoo 시세 새로고침", use_container_width=True):
-        fetch_yahoo_market.clear()
-        st.rerun()
  
 # ---------------- 매매기록 ----------------
 with tab_trade:
@@ -3019,7 +3194,7 @@ with tab_settings:
             n_version = st.selectbox("버전 (예비금 규칙)", ["v3.5", "v3.7"], index=["v3.5", "v3.7"].index(_cur_ver) if _cur_ver in ["v3.5", "v3.7"] else 0)
             _set_parents = [pp["name"] for pp in data["portfolios"] if pp["id"] != current_p["id"] and not (pp.get("config") or {}).get("is_reserve")]
             _cur_parent = cfg.get("reserve_parent")
-            n_parent = st.selectbox("연동 본계좌 (T≥20일 때 예비금 활성화)", _set_parents, index=_set_parents.index(_cur_parent) if _cur_parent in _set_parents else 0) if _set_parents else None
+            n_parent = st.selectbox("연동 본계좌 (T>19.00일 때 예비금 활성화)", _set_parents, index=_set_parents.index(_cur_parent) if _cur_parent in _set_parents else 0) if _set_parents else None
         else:
             n_version = cfg.get("version", "v3.3")
             n_parent = cfg.get("reserve_parent")
