@@ -2693,7 +2693,7 @@
     },
     {
       "id": 5,
-      "name": "본계좌 예비금",
+      "name": "본계좌 미니추추",
       "config": {
         "symbol": "SOXL",
         "splits": 10,
