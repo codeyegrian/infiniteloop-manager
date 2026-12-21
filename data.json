@@ -3062,11 +3062,25 @@
           "id": 2,
           "startDate": "2026-12-17",
           "startCapital": 23249.191,
-          "cash": 23249.191,
-          "qty": 0.0,
-          "avgCost": 0.0,
-          "T": 0.0,
-          "trades": [],
+          "cash": 20940.421,
+          "qty": 51.0,
+          "avgCost": 45.27,
+          "T": 0.9931,
+          "trades": [
+            {
+              "id": 1,
+              "date": "2026-12-18",
+              "type": "buy",
+              "price": 45.27,
+              "qty": 51.0,
+              "amount": 2308.77,
+              "tDelta": 0.9931,
+              "tAfter": 0.9931,
+              "avgAfter": 45.27,
+              "cashAfter": 20940.421,
+              "pnl": null
+            }
+          ],
           "status": "active"
         }
       ]
