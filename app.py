@@ -499,7 +499,85 @@ def fetch_yahoo_market(symbol):
         raise RuntimeError(f"{symbol} Yahoo 일봉 데이터를 가져오지 못했습니다.")
  
     daily = daily.dropna(subset=["Close"]).copy()
- 
+
+    # Yahoo(yfinance)가 전일 봉을 빠뜨리는 경우가 있어(2026-12-22 봉 OHLC가
+    # None) 빠진 날짜를 여러 소스에서 순서대로 채운다.
+    # 1) Yahoo 60분봉 재구성  2) Stooq 일봉 CSV  3) Nasdaq API
+    try:
+        _have = {d.date() for d in pd.to_datetime(daily.index).tz_convert(NY_TZ)}
+        _agg = {}
+
+        _min_date = min(_have) if _have else None
+
+        def _add(_d, _o, _h, _l, _c):
+            if _d in _have or _d in _agg or _c is None:
+                return
+            if _min_date and _d < _min_date:
+                return
+            _agg[_d] = {"Open": float(_o), "High": float(_h),
+                        "Low": float(_l), "Close": float(_c)}
+
+        # 1) Yahoo 60분봉
+        try:
+            _r = requests.get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=60m&range=1mo",
+                headers={"User-Agent": "Mozilla/5.0"}, timeout=10,
+            )
+            _res = _r.json()["chart"]["result"][0]
+            _q = _res["indicators"]["quote"][0]
+            _tmp = {}
+            for _i, _t in enumerate(_res["timestamp"]):
+                if _q["close"][_i] is None:
+                    continue
+                _d = datetime.fromtimestamp(_t, NY_TZ).date()
+                _a = _tmp.setdefault(_d, {"Open": _q["open"][_i], "High": _q["high"][_i],
+                                          "Low": _q["low"][_i], "Close": _q["close"][_i]})
+                _a["High"] = max(_a["High"], _q["high"][_i] or _a["High"])
+                _a["Low"] = min(_a["Low"], _q["low"][_i] or _a["Low"])
+                _a["Close"] = _q["close"][_i]
+            for _d, _a in _tmp.items():
+                _add(_d, _a["Open"], _a["High"], _a["Low"], _a["Close"])
+        except Exception:
+            pass
+
+        # 2) Stooq 일봉 CSV
+        try:
+            _r = requests.get(
+                f"https://stooq.com/q/d/l/?s={symbol.lower()}.us&i=d",
+                headers={"User-Agent": "Mozilla/5.0"}, timeout=8,
+            )
+            for _line in _r.text.splitlines()[1:]:
+                _p = _line.split(",")
+                if len(_p) < 5:
+                    continue
+                _add(datetime.strptime(_p[0], "%Y-%m-%d").date(),
+                     _p[1], _p[2], _p[3], _p[4])
+        except Exception:
+            pass
+
+        # 3) Nasdaq API
+        try:
+            _r = requests.get(
+                f"https://api.nasdaq.com/api/quote/{symbol}/historical?assetclass=etf&limit=9999",
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                timeout=8,
+            )
+            for _row in (_r.json().get("data") or {}).get("tradesTable", {}).get("rows", []):
+                _add(datetime.strptime(_row["date"], "%m/%d/%Y").date(),
+                     _row["open"].replace("$", "").replace(",", ""),
+                     _row["high"].replace("$", "").replace(",", ""),
+                     _row["low"].replace("$", "").replace(",", ""),
+                     _row["close"].replace("$", "").replace(",", ""))
+        except Exception:
+            pass
+
+        if _agg:
+            _fill = pd.DataFrame.from_dict(_agg, orient="index")
+            _fill.index = pd.DatetimeIndex(_fill.index).tz_localize(NY_TZ)
+            daily = pd.concat([daily, _fill]).sort_index()
+    except Exception:
+        pass
+
     now_et = datetime.now(NY_TZ)
     current_date = now_et.date()
  
@@ -1574,9 +1652,15 @@ def compute_guide(p, market=None, reserve_parent_T=None):
     # 쿼터매도가 걸리는 날(현재가 >= 별지점)에는 매도 후 값을 12:40 현재가로 추정해 매수를 계산한다.
     # 매도 후 T = T x (1 - 실제 매도비율), 평단은 매도해도 안 바뀌므로 매도 후 별지점은 T만으로 계산.
     # 잔금 증가분 = 매도주수 x min(평단, 현재가) (익절이면 원가 부분만 잔금에, 손절이면 매도대금 전액).
+    # ---- 2026-12-04 에이든 지시: 별지점 5% 이내 근접 시 미리 보여주기 ----
+    # 쿼터매도가 간당간당할 때(현재가가 별지점 바로 아래) 종가에 걸릴지 안 걸릴지 모른다.
+    # 그럴 때 미리 추정치를 보여줘야 에이든이 판단할 수 있다. 그래서 현재가가 별지점의
+    # 95% 이상이면(별지점 아래 5% 이내 근접) 추정치를 미리 계산해 대시보드에 표시한다.
+    # 단, 주문서(daily_order_guide.py)의 실제 매수는 트리거가 실제로 걸렸을 때만
+    # 추정치를 쓴다 — 미리보기(est_triggered=False)는 표시용이다.
     est_post_sell = None
     if (r["qty"] > 0 and star_point is not None and close is not None and close > 0
-            and close >= star_point and not is_first_buy and not is_exit_day):
+            and close >= star_point * 0.95 and not is_first_buy and not is_exit_day):
         _nq = int(r["qty"] * 0.25)
         if _nq > 0:
             _ratio = _nq / r["qty"]
@@ -1608,6 +1692,7 @@ def compute_guide(p, market=None, reserve_parent_T=None):
                     est_cash=_est_cash, est_action=_est_action,
                     est_1x=_est_1x, est_fill=_est_fill, est_qty=_est_qty,
                     est_amt=_est_amt, sell_qty=_nq,
+                    est_triggered=(close >= star_point),
                 )
 
     # (참고) "현재가 기준"(매도 전 기준 매수)과 "쿼터매도후 추정치"(매도 후 추정 기준 매수)는
